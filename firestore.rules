@@ -1,0 +1,682 @@
+rules_version = '2';
+
+// ============================================================================
+// Agrov Kisan Mart — Cloud Firestore Security Rules (Prototype)
+// ============================================================================
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// 1. Collection: customers/{uid}
+//    Document ID: Firebase Auth UID (matches request.auth.uid)
+//    Note: Contains PII (phone, email, address, coords) — strictly owner/admin read only.
+//    Fields:
+//      - name: string (required, 1..100 chars)
+//      - role: string (required, 'customer' for self-managed users; 'admin' only via admin)
+//      - phone: string (optional, 7..20 chars)
+//      - email: string (optional, valid email format, 5..120 chars)
+//      - address: string (optional, 0..300 chars)
+//      - mapLocation: string (optional, 0..120 chars)
+//      - coords: string (0..60 chars) OR map {lat: number, lng: number} (optional)
+//      - wishlist: list of product ID strings (optional, max 100 items)
+//      - avatar: string (optional, image URL/asset path, 1..500 chars) or null
+//      - createdAt: timestamp (required, recent on create, immutable on update)
+//      - updatedAt: timestamp (required, recent on create/update)
+//
+// 2. Collection: stores/{storeId}
+//    Document ID: Auto-ID or store slug
+//    Note: Public storefront & QR verification metadata (business contact only, no personal PII).
+//    Fields:
+//      - ownerUid: string (required, 1..128 chars, == auth.uid on create, immutable on update)
+//      - storeName: string (required, 1..120 chars)
+//      - ownerName: string (required, 1..100 chars)
+//      - licenseNo: string (required, 1..60 chars)
+//      - locationCode: string (required, 1..60 chars)
+//      - address: string (required, 1..300 chars)
+//      - phone: string (required, 7..20 chars — public store contact)
+//      - receiptSettings: map (optional, keys: title, tagline, showGst, guarantee, footerText, signatureText)
+//      - photo: string (optional, image URL/asset path, 1..500 chars)
+//      - rating: number (optional, 0..5)
+//      - createdAt: timestamp (optional, recent on create, immutable on update)
+//      - updatedAt: timestamp (optional, recent on create/update)
+//
+// 3. Collection: products/{productId}
+//    Document ID: Auto-ID or product slug
+//    Note: Public marketplace catalog.
+//    Fields:
+//      - ownerUid: string (required, 1..128 chars, == auth.uid on create, immutable on update)
+//      - storeId: string (optional, 1..80 chars)
+//      - id: string (optional, 1..80 chars)
+//      - nameHi: string (required, 1..150 chars)
+//      - nameEn: string (optional, 1..150 chars)
+//      - category: string (required, enum: daal, pulses, rice, wheat, seeds, pesticides, fertilizers, farm-tools, farm_tools, tools)
+//      - subTypeHi: string (optional, 0..80 chars)
+//      - price: number (required, > 0 and <= 1000000)
+//      - mrp: number (required, >= price and <= 2000000)
+//      - unit: string (optional, 1..40 chars)
+//      - rating: number (optional, 0..5)
+//      - reviews: int (optional, 0..1000000)
+//      - storeName: string (optional, 1..120 chars)
+//      - storeLoc: string (optional, 0..200 chars)
+//      - distanceKm: string (optional, 0..30 chars)
+//      - travelTime: string (optional, 0..30 chars)
+//      - licenseNo: string (optional, 0..60 chars)
+//      - receiptId: string (optional, 0..60 chars)
+//      - badge: string (optional, 0..60 chars)
+//      - purity: string (optional, 0..300 chars)
+//      - availableQty: string (optional, 0..80 chars)
+//      - maxOrderQty: int (optional, 1..10000)
+//      - packOptions: list of maps {label: string, mult: number} (optional, max 10 items)
+//      - image: string (optional, image URL/asset path, 1..500 chars)
+//      - inStock: bool (optional)
+//      - createdAt: timestamp (optional, recent on create, immutable on update)
+//      - updatedAt: timestamp (optional, recent on create/update)
+//
+// 4. Collection: orders/{orderId}
+//    Document ID: Order ID (e.g. AGV-ORD-xxxx) or Auto-ID
+//    Note: Accessible only to the ordering customer, the fulfilling store owner, or admin.
+//    Fields:
+//      - customerUid: string (required, 1..128 chars, == auth.uid on create, immutable)
+//      - storeOwnerUid: string (required, 1..128 chars, immutable)
+//      - storeId: string (optional, 1..80 chars)
+//      - storeName: string (optional, 1..120 chars)
+//      - status: string (required, 'confirmed' on create; valid forward transitions on update)
+//      - totalAmount: number (optional if amount provided, > 0 and <= 10000000)
+//      - amount: number (optional if totalAmount provided, > 0 and <= 10000000)
+//      - items: list (optional, max 50 items)
+//      - item: string (optional, 1..200 chars)
+//      - customerName: string (optional, 1..100 chars)
+//      - customerPhone: string (optional, 7..20 chars)
+//      - deliveryAddress: string (optional, 1..300 chars)
+//      - step: int (optional, 1..5; 1 or 2 on create)
+//      - trackingEvents: list (optional, max 30 items)
+//      - riderName: string (optional, 1..80 chars)
+//      - eta: string (optional, 1..80 chars)
+//      - receiptId: string (optional, 1..80 chars)
+//      - couponCode: string (optional, 0..30 chars)
+//      - discountAmount: number (optional, 0..1000000)
+//      - createdAt: timestamp (required, recent on create, immutable)
+//      - updatedAt: timestamp (optional, recent on update)
+//
+// 5. Collection: receipts/{receiptId}
+//    Document ID: Receipt number (e.g. KY-RCPT-9042)
+//    Note: Public exact `get` lookup enabled for digital receipt verification;
+//          collection `list` restricted to customer, issuing store owner, or admin.
+//          Must NOT store sensitive PII (phone, email, full home address).
+//    Fields:
+//      - id: string (optional, 1..80 chars)
+//      - customerUid: string (required, 1..128 chars, immutable)
+//      - storeOwnerUid: string (required, 1..128 chars, immutable)
+//      - storeId: string (optional, 1..80 chars)
+//      - orderId: string (optional, 1..80 chars)
+//      - storeName: string (required, 1..120 chars)
+//      - licenseNo: string (required, 1..60 chars, immutable)
+//      - customer: string (required, 1..120 chars — display label/village)
+//      - category: string (optional, valid product category)
+//      - itemSold: string (required, 1..250 chars)
+//      - amount: number (required, > 0 and <= 10000000, immutable)
+//      - guarantee: string (required, 1..300 chars)
+//      - date: string (optional, 1..40 chars)
+//      - createdAt: timestamp (required, recent on create, immutable)
+//
+// 6. Collection: supportQueries/{queryId}
+//    Document ID: Auto-ID or ticket ID
+//    Note: Contains farmer PII (phone, details) — readable only by creator or admin.
+//    Fields:
+//      - customerUid: string (required, == auth.uid on create, immutable)
+//      - name: string (required, 1..100 chars)
+//      - phone: string (required, 7..20 chars)
+//      - stateDistrict: string (required, 1..120 chars)
+//      - details: string (required, 5..1500 chars)
+//      - ticketId: string (optional, 1..40 chars)
+//      - queryType: string (optional, 1..100 chars)
+//      - status: string (optional, enum: open, pending, resolved; open/pending on create)
+//      - adminNote: string (optional, 0..500 chars)
+//      - createdAt: timestamp (required, == request.time on create, immutable)
+//      - updatedAt: timestamp (optional, timestamp)
+//
+// 7. Collection: qaTopics/{topicId}
+//    Document ID: Topic slug (e.g. qa-paddy-ballia) or Auto-ID
+//    Note: Public read for crop guidance; authenticated users may author/manage
+//          their own custom Q&A entries; admins may manage any entry.
+//    Fields:
+//      - authorUid: string (required, 1..128 chars, == auth.uid on create, immutable)
+//      - id: string (optional, 1..80 chars)
+//      - cat: string (required, enum: grain, pulses, oilseed, soil, cash, quality, weather, other)
+//      - icon: string (optional, 1..16 chars)
+//      - badgeHi: string (optional, 0..100 chars)
+//      - badgeEn: string (optional, 0..100 chars)
+//      - questionHi: string (required, 5..300 chars)
+//      - questionEn: string (optional, 0..300 chars)
+//      - summaryHi: string (required, 5..1500 chars)
+//      - summaryEn: string (optional, 0..1500 chars)
+//      - soilHi: string (optional, 0..200 chars)
+//      - soilEn: string (optional, 0..200 chars)
+//      - cropImg: string (optional, image URL/asset path, 1..500 chars)
+//      - stepImg: string (optional, image URL/asset path, 1..500 chars)
+//      - proofImg: string (optional, image URL/asset path, 1..500 chars)
+//      - steps: list (optional, max 15 items)
+//      - dosHi: list (optional, max 15 items)
+//      - dosEn: list (optional, max 15 items)
+//      - dontsHi: list (optional, max 15 items)
+//      - dontsEn: list (optional, max 15 items)
+//      - proof: map (optional, max 10 keys)
+//      - createdAt: timestamp (optional, recent on create, immutable)
+//      - updatedAt: timestamp (optional, recent on create/update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Trusted RBAC authority strictly from Firebase Auth custom claims
+    function isAdmin() {
+      return isAuthenticated() && request.auth.token.admin == true;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return field in request.resource.data &&
+             isValidString(request.resource.data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             isValidString(request.resource.data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 120 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidPhone(phone) {
+      return isValidString(phone, 7, 20);
+    }
+
+    // Restrict images to http(s) URLs or known local root app assets (blocks XSS & 1MB data URIs)
+    function isValidImageRef(val) {
+      return isValidString(val, 1, 500) &&
+             (val.matches("^https://.*") ||
+              val.matches("^http://.*") ||
+              val.matches("^agrov-[a-zA-Z0-9._-]+$") ||
+              val == "Agrovlogo.png" ||
+              val == "farm-bg.svg");
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isRecent(timeVal) {
+      return timeVal is timestamp &&
+             timeVal > request.time - duration.value(5, 'm') &&
+             timeVal <= request.time;
+    }
+
+    function isValidCategory(cat) {
+      return cat in [
+        'daal', 'pulses', 'rice', 'wheat', 'seeds',
+        'pesticides', 'fertilizers', 'farm-tools', 'farm_tools', 'tools'
+      ];
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidCustomerCoords(coords) {
+      return isValidString(coords, 0, 60) ||
+             (coords is map &&
+              coords.keys().hasOnly(['lat', 'lng']) &&
+              coords.keys().hasAll(['lat', 'lng']) &&
+              coords.lat is number && coords.lat >= -90 && coords.lat <= 90 &&
+              coords.lng is number && coords.lng >= -180 && coords.lng <= 180);
+    }
+
+    function isValidCustomer(data) {
+      return hasOnlyAllowedFields([
+               'name', 'phone', 'email', 'address', 'mapLocation',
+               'coords', 'wishlist', 'updatedAt', 'createdAt', 'role', 'avatar'
+             ]) &&
+             hasRequiredFields(['name', 'role', 'createdAt', 'updatedAt']) &&
+             isValidString(data.name, 1, 100) &&
+             data.role in ['customer', 'store_owner', 'admin'] &&
+             (!('phone' in data) || isValidPhone(data.phone)) &&
+             (!('email' in data) || isValidEmail(data.email)) &&
+             isValidOptionalString('address', 0, 300) &&
+             isValidOptionalString('mapLocation', 0, 120) &&
+             (!('coords' in data) || isValidCustomerCoords(data.coords)) &&
+             (!('wishlist' in data) || (
+               isValidList(data.wishlist, 100) &&
+               (data.wishlist.size() == 0 || isValidString(data.wishlist[0], 1, 80))
+             )) &&
+             (!('avatar' in data) || data.avatar == null || isValidImageRef(data.avatar)) &&
+             data.createdAt is timestamp &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidReceiptSettings(rs) {
+      return rs is map &&
+             rs.keys().hasOnly(['title', 'tagline', 'showGst', 'guarantee', 'footerText', 'signatureText']) &&
+             (!('title' in rs) || isValidString(rs.title, 1, 120)) &&
+             (!('tagline' in rs) || isValidString(rs.tagline, 0, 200)) &&
+             (!('showGst' in rs) || rs.showGst is bool) &&
+             (!('guarantee' in rs) || isValidString(rs.guarantee, 0, 300)) &&
+             (!('footerText' in rs) || isValidString(rs.footerText, 0, 400)) &&
+             (!('signatureText' in rs) || isValidString(rs.signatureText, 0, 120));
+    }
+
+    function isValidStore(data) {
+      return hasOnlyAllowedFields([
+               'ownerUid', 'storeName', 'ownerName', 'licenseNo', 'locationCode',
+               'address', 'phone', 'receiptSettings', 'photo', 'rating',
+               'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'ownerUid', 'storeName', 'ownerName', 'licenseNo',
+               'locationCode', 'address', 'phone'
+             ]) &&
+             isValidString(data.ownerUid, 1, 128) &&
+             isValidString(data.storeName, 1, 120) &&
+             isValidString(data.ownerName, 1, 100) &&
+             isValidString(data.licenseNo, 1, 60) &&
+             isValidString(data.locationCode, 1, 60) &&
+             isValidString(data.address, 1, 300) &&
+             isValidPhone(data.phone) &&
+             (!('receiptSettings' in data) || isValidReceiptSettings(data.receiptSettings)) &&
+             (!('photo' in data) || isValidImageRef(data.photo)) &&
+             (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5)) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || isRecent(data.updatedAt));
+    }
+
+    function isValidProduct(data) {
+      return hasOnlyAllowedFields([
+               'id', 'ownerUid', 'storeId', 'nameHi', 'nameEn', 'category', 'subTypeHi',
+               'price', 'mrp', 'unit', 'rating', 'reviews', 'storeName', 'storeLoc',
+               'distanceKm', 'travelTime', 'licenseNo', 'receiptId', 'badge', 'purity',
+               'availableQty', 'maxOrderQty', 'packOptions', 'image', 'inStock',
+               'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['ownerUid', 'nameHi', 'category', 'price', 'mrp']) &&
+             isValidString(data.ownerUid, 1, 128) &&
+             isValidOptionalString('id', 1, 80) &&
+             isValidOptionalString('storeId', 1, 80) &&
+             isValidString(data.nameHi, 1, 150) &&
+             isValidOptionalString('nameEn', 1, 150) &&
+             isValidCategory(data.category) &&
+             isValidOptionalString('subTypeHi', 0, 80) &&
+             data.price is number && data.price > 0 && data.price <= 1000000 &&
+             data.mrp is number && data.mrp >= data.price && data.mrp <= 2000000 &&
+             isValidOptionalString('unit', 1, 40) &&
+             (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5)) &&
+             (!('reviews' in data) || (data.reviews is int && data.reviews >= 0 && data.reviews <= 1000000)) &&
+             isValidOptionalString('storeName', 1, 120) &&
+             isValidOptionalString('storeLoc', 0, 200) &&
+             isValidOptionalString('distanceKm', 0, 30) &&
+             isValidOptionalString('travelTime', 0, 30) &&
+             isValidOptionalString('licenseNo', 0, 60) &&
+             isValidOptionalString('receiptId', 0, 60) &&
+             isValidOptionalString('badge', 0, 60) &&
+             isValidOptionalString('purity', 0, 300) &&
+             isValidOptionalString('availableQty', 0, 80) &&
+             (!('maxOrderQty' in data) || (data.maxOrderQty is int && data.maxOrderQty >= 1 && data.maxOrderQty <= 10000)) &&
+             (!('packOptions' in data) || (
+               isValidList(data.packOptions, 10) &&
+               (data.packOptions.size() == 0 || (
+                 data.packOptions[0] is map &&
+                 data.packOptions[0].keys().hasOnly(['label', 'mult']) &&
+                 data.packOptions[0].keys().hasAll(['label', 'mult']) &&
+                 isValidString(data.packOptions[0].label, 1, 50) &&
+                 data.packOptions[0].mult is number && data.packOptions[0].mult > 0 && data.packOptions[0].mult <= 1000
+               ))
+             )) &&
+             (!('image' in data) || isValidImageRef(data.image)) &&
+             (!('inStock' in data) || data.inStock is bool) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || isRecent(data.updatedAt));
+    }
+
+    function isValidOrder(data) {
+      return hasOnlyAllowedFields([
+               'customerUid', 'storeOwnerUid', 'storeId', 'storeName', 'status',
+               'totalAmount', 'amount', 'items', 'item', 'customerName', 'customerPhone',
+               'deliveryAddress', 'step', 'trackingEvents', 'riderName', 'eta',
+               'receiptId', 'couponCode', 'discountAmount', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['customerUid', 'storeOwnerUid', 'status', 'createdAt']) &&
+             ('totalAmount' in data || 'amount' in data) &&
+             isValidString(data.customerUid, 1, 128) &&
+             isValidString(data.storeOwnerUid, 1, 128) &&
+             isValidOptionalString('storeId', 1, 80) &&
+             isValidOptionalString('storeName', 1, 120) &&
+             data.status in ['confirmed', 'packed', 'dispatched', 'out_for_delivery', 'delivered', 'cancelled'] &&
+             (!('totalAmount' in data) || (data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 10000000)) &&
+             (!('amount' in data) || (data.amount is number && data.amount > 0 && data.amount <= 10000000)) &&
+             (!('items' in data) || (
+               isValidList(data.items, 50) &&
+               (data.items.size() == 0 ||
+                isValidString(data.items[0], 1, 150) ||
+                (data.items[0] is map && data.items[0].keys().size() <= 10))
+             )) &&
+             isValidOptionalString('item', 1, 200) &&
+             isValidOptionalString('customerName', 1, 100) &&
+             (!('customerPhone' in data) || isValidPhone(data.customerPhone)) &&
+             isValidOptionalString('deliveryAddress', 1, 300) &&
+             (!('step' in data) || (data.step is int && data.step >= 1 && data.step <= 5)) &&
+             (!('trackingEvents' in data) || (
+               isValidList(data.trackingEvents, 30) &&
+               (data.trackingEvents.size() == 0 ||
+                isValidString(data.trackingEvents[0], 1, 250) ||
+                (data.trackingEvents[0] is map && data.trackingEvents[0].keys().size() <= 10))
+             )) &&
+             isValidOptionalString('riderName', 1, 80) &&
+             isValidOptionalString('eta', 1, 80) &&
+             isValidOptionalString('receiptId', 1, 80) &&
+             isValidOptionalString('couponCode', 0, 30) &&
+             (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1000000)) &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || isRecent(data.updatedAt));
+    }
+
+    function isValidOrderStatusTransition(prevStatus, newStatus) {
+      return prevStatus == newStatus ||
+             (prevStatus == 'confirmed' && newStatus in ['packed', 'dispatched', 'out_for_delivery', 'cancelled']) ||
+             (prevStatus == 'packed' && newStatus in ['dispatched', 'out_for_delivery', 'cancelled']) ||
+             (prevStatus == 'dispatched' && newStatus in ['out_for_delivery', 'delivered', 'cancelled']) ||
+             (prevStatus == 'out_for_delivery' && newStatus in ['delivered', 'cancelled']);
+    }
+
+    function isValidReceipt(data) {
+      return hasOnlyAllowedFields([
+               'id', 'customerUid', 'storeOwnerUid', 'storeId', 'orderId',
+               'storeName', 'licenseNo', 'customer', 'category', 'itemSold',
+               'amount', 'guarantee', 'date', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'customerUid', 'storeOwnerUid', 'storeName', 'licenseNo',
+               'customer', 'itemSold', 'amount', 'guarantee', 'createdAt'
+             ]) &&
+             isValidOptionalString('id', 1, 80) &&
+             isValidString(data.customerUid, 1, 128) &&
+             isValidString(data.storeOwnerUid, 1, 128) &&
+             isValidOptionalString('storeId', 1, 80) &&
+             isValidOptionalString('orderId', 1, 80) &&
+             isValidString(data.storeName, 1, 120) &&
+             isValidString(data.licenseNo, 1, 60) &&
+             isValidString(data.customer, 1, 120) &&
+             (!('category' in data) || isValidCategory(data.category)) &&
+             isValidString(data.itemSold, 1, 250) &&
+             data.amount is number && data.amount > 0 && data.amount <= 10000000 &&
+             isValidString(data.guarantee, 1, 300) &&
+             isValidOptionalString('date', 1, 40) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidSupportQuery(data) {
+      return hasOnlyAllowedFields([
+               'customerUid', 'name', 'phone', 'stateDistrict', 'details',
+               'ticketId', 'queryType', 'status', 'adminNote', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['customerUid', 'name', 'phone', 'stateDistrict', 'details', 'createdAt']) &&
+             isValidString(data.customerUid, 1, 128) &&
+             isValidString(data.name, 1, 100) &&
+             isValidPhone(data.phone) &&
+             isValidString(data.stateDistrict, 1, 120) &&
+             isValidString(data.details, 5, 1500) &&
+             isValidOptionalString('ticketId', 1, 40) &&
+             isValidOptionalString('queryType', 1, 100) &&
+             (!('status' in data) || data.status in ['open', 'pending', 'resolved']) &&
+             isValidOptionalString('adminNote', 0, 500) &&
+             data.createdAt is timestamp &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidQaTopic(data) {
+      return hasOnlyAllowedFields([
+               'authorUid', 'id', 'cat', 'icon', 'badgeHi', 'badgeEn',
+               'questionHi', 'questionEn', 'summaryHi', 'summaryEn',
+               'soilHi', 'soilEn', 'cropImg', 'stepImg', 'proofImg',
+               'steps', 'dosHi', 'dosEn', 'dontsHi', 'dontsEn', 'proof',
+               'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['authorUid', 'cat', 'questionHi', 'summaryHi']) &&
+             isValidString(data.authorUid, 1, 128) &&
+             isValidOptionalString('id', 1, 80) &&
+             data.cat in ['grain', 'pulses', 'oilseed', 'soil', 'cash', 'quality', 'weather', 'other'] &&
+             isValidOptionalString('icon', 1, 16) &&
+             isValidOptionalString('badgeHi', 0, 100) &&
+             isValidOptionalString('badgeEn', 0, 100) &&
+             isValidString(data.questionHi, 5, 300) &&
+             isValidOptionalString('questionEn', 0, 300) &&
+             isValidString(data.summaryHi, 5, 1500) &&
+             isValidOptionalString('summaryEn', 0, 1500) &&
+             isValidOptionalString('soilHi', 0, 200) &&
+             isValidOptionalString('soilEn', 0, 200) &&
+             (!('cropImg' in data) || isValidImageRef(data.cropImg)) &&
+             (!('stepImg' in data) || isValidImageRef(data.stepImg)) &&
+             (!('proofImg' in data) || isValidImageRef(data.proofImg)) &&
+             (!('steps' in data) || (
+               isValidList(data.steps, 15) &&
+               (data.steps.size() == 0 || (
+                 data.steps[0] is map &&
+                 data.steps[0].keys().hasOnly(['step', 'stepEn', 'perAcreQty', 'howHi', 'howEn'])
+               ))
+             )) &&
+             (!('dosHi' in data) || (isValidList(data.dosHi, 15) && (data.dosHi.size() == 0 || isValidString(data.dosHi[0], 1, 300)))) &&
+             (!('dosEn' in data) || (isValidList(data.dosEn, 15) && (data.dosEn.size() == 0 || isValidString(data.dosEn[0], 1, 300)))) &&
+             (!('dontsHi' in data) || (isValidList(data.dontsHi, 15) && (data.dontsHi.size() == 0 || isValidString(data.dontsHi[0], 1, 300)))) &&
+             (!('dontsEn' in data) || (isValidList(data.dontsEn, 15) && (data.dontsEn.size() == 0 || isValidString(data.dontsEn[0], 1, 300)))) &&
+             (!('proof' in data) || (
+               data.proof is map &&
+               data.proof.keys().hasOnly([
+                 'farmer', 'farmerEn', 'beforeYield', 'afterYield',
+                 'profit', 'billRef', 'storyHi', 'storyEn'
+               ]) &&
+               (!('farmer' in data.proof) || isValidString(data.proof.farmer, 0, 150)) &&
+               (!('farmerEn' in data.proof) || isValidString(data.proof.farmerEn, 0, 150)) &&
+               (!('beforeYield' in data.proof) || isValidString(data.proof.beforeYield, 0, 100)) &&
+               (!('afterYield' in data.proof) || isValidString(data.proof.afterYield, 0, 100)) &&
+               (!('profit' in data.proof) || isValidString(data.proof.profit, 0, 100)) &&
+               (!('billRef' in data.proof) || isValidString(data.proof.billRef, 0, 60)) &&
+               (!('storyHi' in data.proof) || isValidString(data.proof.storyHi, 0, 1000)) &&
+               (!('storyEn' in data.proof) || isValidString(data.proof.storyEn, 0, 1000))
+             )) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || isRecent(data.updatedAt));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Customer Profiles (PII-protected: strictly owner or admin)
+    match /customers/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Customers may only register with role == 'customer' (no self-escalation)
+      allow create: if isValidCustomer(request.resource.data) &&
+                       isRecent(request.resource.data.createdAt) &&
+                       ((isOwner(uid) && request.resource.data.role == 'customer') || isAdmin());
+
+      // Customers may update their own profile, but role & createdAt remain immutable
+      allow update: if isValidCustomer(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       ((isOwner(uid) &&
+                         request.resource.data.role == resource.data.role &&
+                         request.resource.data.role == 'customer') || isAdmin());
+
+      allow delete: if isAdmin();
+    }
+
+    // 2. Stores (Public storefront/QR metadata; writes restricted to ownerUid or admin)
+    match /stores/{storeId} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+                       isValidStore(request.resource.data) &&
+                       (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+                       (request.resource.data.ownerUid == request.auth.uid || isAdmin());
+
+      allow update: if isAuthenticated() &&
+                       isValidStore(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       ((resource.data.ownerUid == request.auth.uid &&
+                         request.resource.data.ownerUid == resource.data.ownerUid) || isAdmin());
+
+      allow delete: if isAuthenticated() &&
+                       (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 3. Products (Public catalog; writes restricted to ownerUid or admin)
+    match /products/{productId} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+                       isValidProduct(request.resource.data) &&
+                       (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+                       (request.resource.data.ownerUid == request.auth.uid || isAdmin());
+
+      allow update: if isAuthenticated() &&
+                       isValidProduct(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       ((resource.data.ownerUid == request.auth.uid &&
+                         request.resource.data.ownerUid == resource.data.ownerUid) || isAdmin());
+
+      allow delete: if isAuthenticated() &&
+                       (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 4. Orders (Customer creates with status 'confirmed'; store owner/admin updates tracking)
+    match /orders/{orderId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.customerUid == request.auth.uid ||
+                      resource.data.storeOwnerUid == request.auth.uid ||
+                      isAdmin());
+
+      allow create: if isAuthenticated() &&
+                       isValidOrder(request.resource.data) &&
+                       isRecent(request.resource.data.createdAt) &&
+                       ((request.resource.data.customerUid == request.auth.uid &&
+                         request.resource.data.status == 'confirmed' &&
+                         !('riderName' in request.resource.data) &&
+                         (!('step' in request.resource.data) || request.resource.data.step in [1, 2])) ||
+                        isAdmin());
+
+      // Only fulfilling store owner or admin may update delivery tracking checkpoints
+      allow update: if isAuthenticated() &&
+                       isValidOrder(request.resource.data) &&
+                       areImmutableFieldsUnchanged([
+                         'customerUid', 'storeOwnerUid', 'createdAt',
+                         'totalAmount', 'amount', 'items', 'item'
+                       ]) &&
+                       ((resource.data.storeOwnerUid == request.auth.uid &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                           'step', 'trackingEvents', 'riderName', 'status', 'eta', 'updatedAt', 'receiptId'
+                         ]) &&
+                         isValidOrderStatusTransition(resource.data.status, request.resource.data.status)) ||
+                        isAdmin());
+
+      allow delete: if isAdmin();
+    }
+
+    // 5. Receipts (Exact `get` allowed for public QR/bill verification; `list` restricted to owner/store/admin)
+    match /receipts/{receiptId} {
+      allow get: if true;
+
+      allow list: if isAuthenticated() &&
+                     (resource.data.customerUid == request.auth.uid ||
+                      resource.data.storeOwnerUid == request.auth.uid ||
+                      isAdmin());
+
+      // Prevent customer receipt forgery: only issuing store owner or admin may create/update receipts
+      allow create: if isAuthenticated() &&
+                       isValidReceipt(request.resource.data) &&
+                       isRecent(request.resource.data.createdAt) &&
+                       (request.resource.data.storeOwnerUid == request.auth.uid || isAdmin());
+
+      allow update: if isAuthenticated() &&
+                       isValidReceipt(request.resource.data) &&
+                       areImmutableFieldsUnchanged([
+                         'customerUid', 'storeOwnerUid', 'createdAt', 'amount', 'licenseNo'
+                       ]) &&
+                       (resource.data.storeOwnerUid == request.auth.uid || isAdmin());
+
+      allow delete: if isAdmin();
+    }
+
+    // 6. Support Queries (Farmer help tickets — private to creator or admin)
+    match /supportQueries/{queryId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.customerUid == request.auth.uid || isAdmin());
+
+      allow create: if isAuthenticated() &&
+                       isValidSupportQuery(request.resource.data) &&
+                       request.resource.data.customerUid == request.auth.uid &&
+                       request.resource.data.createdAt == request.time &&
+                       (!('status' in request.resource.data) ||
+                        request.resource.data.status in ['open', 'pending']);
+
+      allow update: if isAdmin() &&
+                       isValidSupportQuery(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['customerUid', 'createdAt']);
+
+      allow delete: if isAdmin();
+    }
+
+    // 7. Crop Guidance Q&A Topics (Public read; authenticated authors or admin may write)
+    match /qaTopics/{topicId} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+                       isValidQaTopic(request.resource.data) &&
+                       (!('createdAt' in request.resource.data) || isRecent(request.resource.data.createdAt)) &&
+                       (request.resource.data.authorUid == request.auth.uid || isAdmin());
+
+      allow update: if isAuthenticated() &&
+                       isValidQaTopic(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       ((resource.data.authorUid == request.auth.uid &&
+                         request.resource.data.authorUid == resource.data.authorUid) || isAdmin());
+
+      allow delete: if isAuthenticated() &&
+                       (resource.data.authorUid == request.auth.uid || isAdmin());
+    }
+
+    // 8. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
