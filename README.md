@@ -1,2 +1,0 @@
-# Agrov
-agricultural
